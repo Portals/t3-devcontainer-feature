@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+source /etc/t3-code.env
+[[ "$(id -un)" == "$T3_DEV_USER" ]] || { echo "Run as $T3_DEV_USER" >&2; exit 1; }
+export T3CODE_HOME="${T3CODE_HOME:-/var/lib/t3-code}"
+source /usr/local/share/t3-code/server-state.sh
+umask 077
+mkdir -p "$T3CODE_HOME/logs" "$T3CODE_HOME/run"
+
+t3_lifecycle_lock
+# Never run T3 on a half-finished update. Only the updater starts the version it is activating.
+if [[ "${1:-}" != --activating && -L "$state/runtime/activating" ]]; then
+    T3_UPDATE_LOCK_FD=7 bash /usr/local/share/t3-code/runtime-update.sh --recover || {
+        echo "T3 was not started because an interrupted update could not be rolled back. The saved state is in $state/runtime/$(readlink "$state/runtime/activating")." >&2
+        exit 1
+    }
+fi
+if t3_server_ready; then
+    echo "T3 endpoint is already available on port $T3_PORT"
+    exit 0
+fi
+
+if [[ -n "$(t3_listener_inodes)" ]]; then
+    echo "Port $T3_PORT is occupied without a healthy managed T3 server." >&2
+    exit 1
+fi
+
+# setsid gives our child its own process group. A failed supervisor may
+# already have exited while its browser descendants are still running.
+cleanup_start() {
+    trap '' HUP INT TERM
+    # Cancellation can also arrive before setsid creates the group.
+    kill -TERM -- "-$worker" 2>/dev/null || kill -TERM "$worker" 2>/dev/null || true
+    for _attempt in {1..50}; do
+        kill -0 -- "-$worker" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -KILL -- "-$worker" 2>/dev/null || true
+    wait "$worker" 2>/dev/null || true
+}
+
+# Defer cancellation across the fork until we know which worker to clean up.
+cancelled=0
+cancel_start() {
+    cancelled=$1
+    if [[ -n "${worker:-}" ]]; then exit "$cancelled"; fi
+}
+worker=
+trap 'cancel_start 129' HUP
+trap 'cancel_start 130' INT
+trap 'cancel_start 143' TERM
+trap 'if [[ -n "$worker" ]]; then cleanup_start; fi' EXIT
+nohup setsid /usr/local/bin/t3-code-run >>"$T3CODE_HOME/logs/server.log" 2>&1 </dev/null 7>&- &
+worker=$!
+if (( cancelled )); then exit "$cancelled"; fi
+
+# One deadline covers all preflights, server startup and policy confirmation.
+# Keep the lifecycle lock until this particular startup succeeds or is reaped.
+startup_timeout=120
+deadline=$((SECONDS + startup_timeout))
+while (( SECONDS < deadline )); do
+    if t3_server_ready; then
+        trap - EXIT HUP INT TERM
+        echo "T3 ready on container port $T3_PORT; logs: $T3CODE_HOME/logs/server.log"
+        exit 0
+    fi
+    kill -0 "$worker" 2>/dev/null || break
+    sleep 1
+done
+
+if kill -0 "$worker" 2>/dev/null; then
+    echo "T3 startup timed out after $startup_timeout seconds. See $state/logs/server.log." > "$state/run/startup-error"
+fi
+if [[ -s "$state/run/startup-error" ]]; then cat "$state/run/startup-error" >&2; fi
+echo "T3 failed to become ready; inspect $T3CODE_HOME/logs/server.log" >&2
+exit 1

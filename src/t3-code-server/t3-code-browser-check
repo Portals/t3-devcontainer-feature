@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source /etc/t3-code.env
+[[ "$(id -un)" == "$T3_DEV_USER" ]] || { echo "Run as $T3_DEV_USER" >&2; exit 1; }
+state=${T3CODE_HOME:-/var/lib/t3-code}
+failure() {
+    local reason=$1 capabilities
+    capabilities=$(awk '$1 == "CapBnd:" {print $2}' /proc/self/status)
+    # Docker does not expose its Privileged flag here. CAP_SYS_ADMIN in the
+    # bounding set is a useful hint even after switching to the dev user.
+    if (( (16#$capabilities & (1 << 21)) != 0 )); then
+        reason+=" This container appears privileged (CAP_SYS_ADMIN), as with Docker-in-Docker."
+    fi
+    reason+=" Check user namespaces and kernel.apparmor_restrict_unprivileged_userns on the Docker host. See /var/log/t3-code-startup.log and rerun t3-code-browser-check."
+    echo "$reason" >&2
+    exit 1
+}
+manifest=/usr/local/share/t3-code/versions.json
+if [[ -r "$state/runtime/current/.resolved-version.json" ]]; then manifest="$state/runtime/current/.resolved-version.json"; fi
+version=$(jq -er '.browser' "$manifest")
+case "$(uname -m)" in
+    x86_64) platform=linux64 ;;
+    aarch64|arm64) platform=linux-arm64 ;;
+    *) exit 1 ;;
+esac
+browser="$state/tools/chrome-headless-shell/$platform/$version/chrome-headless-shell"
+[[ -x "$browser" ]] || { echo 'Prepared browser is missing. Rebuild the devcontainer, then run t3-code-browser-check. See /var/log/t3-code-startup.log.' >&2; exit 1; }
+fc-match sans-serif
+temporary=$(mktemp -d)
+trap 'rm -rf "$temporary"' EXIT
+timeout --foreground 30 "$browser" --headless --disable-gpu --disable-dev-shm-usage --no-first-run \
+    --user-data-dir="$temporary/profile" --dump-dom 'data:text/html,<p>T3 browser ready</p>' \
+    >"$temporary/dom" 2>"$temporary/stderr" || {
+    cat "$temporary/stderr" >&2
+    failure 'Browser sandbox probe failed.'
+}
+grep -F 'T3 browser ready' "$temporary/dom" >/dev/null || failure 'Sandboxed browser did not render the test page.'
+echo 'Sandboxed browser rendered successfully.'

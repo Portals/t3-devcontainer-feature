@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+source /etc/t3-code.env
+
+source /usr/local/share/t3-code/local-access.sh
+if [[ $# != 2 || "$1" != --base-url ]] || ! t3_loopback_url "$2"; then
+    echo 'Usage: t3-code-pair --base-url http://127.0.0.1:PORT (use the published host port)' >&2
+    exit 1
+fi
+if [[ "$(id -u)" == 0 ]]; then
+    [[ "$(id -u -- "$T3_DEV_USER")" != 0 ]] || exit 1
+    exec runuser -u "$T3_DEV_USER" -- env HOME="$T3_DEV_HOME" /usr/local/bin/t3-code-pair "$@"
+fi
+[[ "$(id -un)" == "$T3_DEV_USER" ]] || { echo "Run as $T3_DEV_USER" >&2; exit 1; }
+export T3CODE_HOME=${T3CODE_HOME:-/var/lib/t3-code}
+source /usr/local/share/t3-code/server-state.sh
+t3_server_ready || { t3-code-status >&2 || true; exit 1; }
+# Keep normal development and browser operations, without relay control or
+# permission to pair other devices from this session.
+scopes=()
+for scope in orchestration:read orchestration:operate settings:write providers:manage environment:maintain \
+    preview:operate diagnostics:read terminal:read terminal:operate source-control:write \
+    filesystem:read filesystem:write access:read; do
+    scopes+=(--scope "$scope")
+done
+# Print just the one-time link. Keep the token out of arguments and logs.
+/usr/local/bin/t3 auth pairing create --base-dir "$T3CODE_HOME" --base-url "$2" --ttl 5m "${scopes[@]}" --json |
+    jq -er --arg base "$2" '.pairUrl | select(startswith($base + "/pair#token="))'

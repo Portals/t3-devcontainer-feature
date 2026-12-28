@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+source /etc/t3-code.env
+[[ "$(id -un)" == "$T3_DEV_USER" ]]
+export T3CODE_HOME="${T3CODE_HOME:-/var/lib/t3-code}"
+umask 077
+mkdir -p "$T3CODE_HOME/run" "$T3CODE_HOME/logs"
+exec 9>"$T3CODE_HOME/run/server.lock"
+flock -n 9 || exit 0
+
+printf '%s\n' "$$" > "$T3CODE_HOME/run/server.pid"
+child=
+forwarder=
+finish() {
+    trap - EXIT TERM INT
+    if [[ -n "$forwarder" ]]; then
+        kill -TERM "$forwarder" 2>/dev/null || true
+        wait "$forwarder" 2>/dev/null || true
+    fi
+    if [[ -n "$child" ]]; then
+        kill -TERM "$child" 2>/dev/null || true
+        wait "$child" 2>/dev/null || true
+    fi
+    rm -f "$T3CODE_HOME/run/server.pid"
+}
+trap finish EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT
+
+fail_start() {
+    echo "$1" | tee "$T3CODE_HOME/run/startup-error" >&2
+    exit 1
+}
+rm -f "$T3CODE_HOME/run/startup-error"
+source /usr/local/share/t3-code/local-access.sh
+t3_check_runtime /usr/local/bin/t3 9>&- || fail_start 'Required T3 managed policy unavailable or unsupported. Inspect the server log.'
+if command -v tailscale >/dev/null || [[ -e /run/tailscale/tailscaled.sock || -e /sys/class/net/tailscale0 ]]; then
+    fail_start 'T3 requires a local Docker bridge without Tailscale in this container.'
+fi
+
+workspace=${T3_WORKSPACE:-$T3_DEFAULT_WORKSPACE}
+if [[ "$workspace" == auto ]]; then
+    workspace=$HOME
+    if [[ -d /workspace ]]; then
+        workspace=/workspace
+    elif [[ -d /workspaces ]]; then
+        mapfile -d '' -t candidates < <(find /workspaces -mindepth 1 -maxdepth 1 -type d -print0)
+        if [[ "${#candidates[@]}" == 1 ]]; then
+            workspace=${candidates[0]}
+        elif (( ${#candidates[@]} > 1 )); then
+            fail_start 'Multiple folders under /workspaces. Set the Feature "workspace" option to the repository path, then rebuild.'
+        fi
+    fi
+fi
+
+[[ -d "$workspace" ]] || fail_start "Workspace does not exist: $workspace"
+cd "$workspace"
+# Docker publishes to the bridge IP, not the container loopback. Keep T3 on
+# loopback and accept forwarded connections only from the bridge gateway.
+bridge_error='T3 requires a Docker bridge with one IPv4 default gateway. Check the container network.'
+route=$(ip -j -4 route show default | jq -e 'select(length == 1) | .[0]') || fail_start "$bridge_error"
+device=$(jq -er .dev <<<"$route") || fail_start "$bridge_error"
+gateway=$(jq -er .gateway <<<"$route") || fail_start "$bridge_error"
+ip -d -j link show dev "$device" | jq -e '.[0].linkinfo.info_kind == "veth"' >/dev/null || fail_start "$bridge_error"
+address=$(ip -j -4 route get "$gateway" | jq -er --arg dev "$device" '.[0] | select(.dev == $dev) | .prefsrc') ||
+    fail_start "$bridge_error"
+
+# Check every start, including manual starts and rollback. Only the summary
+# goes into status. Keep Chrome's stderr in the server log.
+if ! diagnostic=$(/usr/local/bin/t3-code-browser-check 9>&- 2>&1); then
+    printf '%s\n' "$diagnostic" >&2
+    fail_start "${diagnostic##*$'\n'}"
+fi
+arguments=(start --mode web --port "$T3_PORT" --base-dir "$T3CODE_HOME" --no-browser)
+if git rev-parse --show-toplevel >/dev/null 2>&1; then
+    arguments+=(--auto-bootstrap-project-from-cwd)
+else
+    arguments+=(--no-auto-bootstrap-project-from-cwd)
+fi
+# Web mode prints a one-time admin link on stdout. Never persist it in logs.
+/usr/local/bin/t3 "${arguments[@]}" "$workspace" >/dev/null &
+child=$!
+# HTTP can answer before T3 publishes its runtime record, particularly on a
+# restart. Wait for this PID and T3's confirmation of the installed policy.
+ready=false
+for _attempt in {1..120}; do
+    kill -0 "$child" 2>/dev/null || fail_start 'T3 exited during startup. Check the server log.'
+    if jq -e --argjson pid "$child" --arg url "http://127.0.0.1:$T3_PORT" '
+        .pid == $pid and .origin == $url and .managedPolicy.source == "/etc/t3code/policy.json"
+        ' "$T3CODE_HOME/userdata/server-runtime.json" >/dev/null 2>&1 &&
+        curl --noproxy '*' -sf --max-time 2 "http://127.0.0.1:$T3_PORT/api/auth/session" |
+            jq -e '.authenticated == false and .auth.policy == "loopback-browser"' >/dev/null; then
+        ready=true
+        break
+    fi
+    sleep 0.25
+done
+[[ "$ready" == true ]] || fail_start 'T3 did not enter managed loopback mode.'
+if ! timeout --foreground 10 /usr/local/bin/t3 policy show 9>&- | grep -F 'loaded this policy.' >/dev/null; then
+    fail_start 'Could not confirm the running T3 server loaded the required policy.'
+fi
+socat "TCP4-LISTEN:$T3_PORT,bind=$address,range=$gateway/32,reuseaddr,fork" "TCP4:127.0.0.1:$T3_PORT" &
+forwarder=$!
+wait -n "$child" "$forwarder"

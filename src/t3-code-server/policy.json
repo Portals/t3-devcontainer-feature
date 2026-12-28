@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "organization": "Local devcontainer",
+  "limits": {
+    "connect": false,
+    "linkedEnvironments": false,
+    "previewTunnel": false,
+    "webhookTasks": false,
+    "telemetry": false
+  }
+}
